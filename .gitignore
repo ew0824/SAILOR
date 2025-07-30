@@ -11,3 +11,6 @@ datasets/robomimic_datasets**
 datasets/robocasa_datasets**
 
 demos/**
+*/checkpoints/**
+*/episodes/**
+**.mp4
