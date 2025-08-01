@@ -36,8 +36,8 @@ def load_quality_metrics():
             'marker': 's'
         },
         '768': {
-            'checkpoints': ['r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8'],
-            'sailor_performance': [0.34, 0.34, 0.42, 0.44, 0.54, 0.56, 0.54, 0.58, 0.62], 
+            'checkpoints': ['r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'],
+            'sailor_performance': [0.34, 0.34, 0.42, 0.44, 0.54, 0.56, 0.54, 0.58, 0.62, 0.62], 
             'color': '#2ca02c',  # Green
             'marker': '^'
         }
