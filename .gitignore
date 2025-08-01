@@ -10,7 +10,9 @@ datasets/maniskill_datasets**
 datasets/robomimic_datasets**
 datasets/robocasa_datasets**
 
-demos/**
+demos**
 */checkpoints/**
 */episodes/**
 **.mp4
+models**
+*.md
