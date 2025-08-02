@@ -85,14 +85,18 @@ def load_model(model_dir: str, device: str = "cuda:0"):
         network_size = 384
         cnn_depth = 24
         dyn_discrete = 24
+    elif "512" in model_name:
+        network_size = 512
+        cnn_depth = 32
+        dyn_discrete = 32
     elif "768" in model_name:
         network_size = 768
         cnn_depth = 48
         dyn_discrete = 48
-    else:
-        network_size = 256
-        cnn_depth = 16
-        dyn_discrete = 16
+    elif "1024" in model_name:
+        network_size = 1024
+        cnn_depth = 64
+        dyn_discrete = 64
     
     print(f"Detected network size: {network_size} (CNN depth: {cnn_depth}, discrete: {dyn_discrete})")
     
@@ -281,7 +285,7 @@ def main():
     horizon = 8
     
     # Model directories to test
-    model_dirs = ["models/256", "models/384"]
+    model_dirs = ["models/256", "models/384", "models/512", "models/768"]
     
     print(f"🎯 Predicting action sequences for episode {episode_id}")
     print(f"📊 Timesteps: {timesteps}")

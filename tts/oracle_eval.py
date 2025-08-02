@@ -1,27 +1,45 @@
 #!/usr/bin/env python3
 """
-Oracle Evaluation Script for SAILOR Action Sequences
-
-This script evaluates predicted action sequences using a "better" model's world model
-as an oracle to simulate the trajectories and assess their quality.
+Oracle Evaluation for Speculative Decoding
+Evaluates predicted action sequences using a "better" model's world model as an oracle.
+Uses SAILOR's sophisticated reward calculation method.
 """
 
-import json
+import pickle
 import numpy as np
 import torch
-import yaml
+import json
 from pathlib import Path
 import sys
 import os
+import yaml
 
-# Add SAILOR diffusion path for data4robotics import
+# Add parent directory to path for imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Add sailor/diffusion to path for data4robotics import
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sailor", "diffusion"))
 
+# Patch SAILOR's hardcoded CUDA usage for CPU compatibility
+import sailor.dreamer.networks as networks
+original_MLP_init = networks.MLP.__init__
+
+def patched_MLP_init(self, inp_dim, shape, layers, units, act="SiLU", norm=True, 
+                     dist="normal", std=1.0, min_std=0.1, max_std=1.0, absmax=None, 
+                     temp=0.1, unimix_ratio=0.01, outscale=1.0, symlog_inputs=False, 
+                     device="cpu", name="NoName"):
+    # Force CPU device if CUDA is not available
+    if device == "cuda" and not torch.cuda.is_available():
+        device = "cpu"
+    return original_MLP_init(self, inp_dim, shape, layers, units, act, norm, 
+                           dist, std, min_std, max_std, absmax, temp, unimix_ratio, 
+                           outscale, symlog_inputs, device, name)
+
+networks.MLP.__init__ = patched_MLP_init
+
 from sailor.dreamer.dreamer_class import Dreamer
-from sailor.dreamer.wm import WorldModel
+from sailor.policies.diffusion_base_policy import DiffusionBasePolicy
 from sailor.classes.preprocess import Preprocessor
 from sailor.classes.resnet_encoder import ResNetEncoder
-from sailor.policies.diffusion_base_policy import DiffusionBasePolicy
 
 
 def load_config_from_checkpoint(config_path):
@@ -84,14 +102,18 @@ def load_oracle_world_model(model_dir: str, device: str = "cuda:0"):
         network_size = 384
         cnn_depth = 24
         dyn_discrete = 24
+    elif "512" in model_name:
+        network_size = 512
+        cnn_depth = 32
+        dyn_discrete = 32
     elif "768" in model_name:
         network_size = 768
         cnn_depth = 48
         dyn_discrete = 48
-    else:
-        network_size = 256
-        cnn_depth = 16
-        dyn_discrete = 16
+    elif "1024" in model_name:
+        network_size = 1024
+        cnn_depth = 64
+        dyn_discrete = 64
     
     print(f"Oracle model size: {network_size} (CNN depth: {cnn_depth}, discrete: {dyn_discrete})")
     
@@ -207,7 +229,12 @@ def load_oracle_world_model(model_dir: str, device: str = "cuda:0"):
     # Load Dreamer checkpoint (this contains the World Model)
     dreamer_path = Path(model_dir) / "latest_residual_checkpoint.pt"
     if dreamer_path.exists():
-        model.load_checkpoint(str(dreamer_path))
+        try:
+            model.load_checkpoint(str(dreamer_path))
+        except:
+            # If loading fails due to CUDA/CPU mismatch, try with map_location
+            checkpoint = torch.load(str(dreamer_path), map_location=torch.device('cpu'))
+            model.load_state_dict(checkpoint)
         print(f"✅ Loaded oracle world model from {dreamer_path}")
     else:
         raise FileNotFoundError(f"Dreamer checkpoint not found at {dreamer_path}")
@@ -217,102 +244,132 @@ def load_oracle_world_model(model_dir: str, device: str = "cuda:0"):
     return model
 
 
-def evaluate_action_sequence(world_model, episode, timestep, action_sequence):
-    """Evaluate an action sequence using the oracle world model."""
-    print(f"🔍 Evaluating action sequence from timestep {timestep}...")
+def evaluate_action_sequence(world_model, action_sequence, initial_obs, horizon=None):
+    """Evaluate action sequence using SAILOR's sophisticated reward calculation."""
+    if horizon is None:
+        horizon = len(action_sequence)
     
-    # Get initial state and images
-    initial_state = episode['state'][timestep].astype(np.float32)
-    initial_agentview = episode['agentview_image'][timestep].astype(np.uint8)
-    initial_eye_in_hand = episode['robot0_eye_in_hand_image'][timestep].astype(np.uint8)
+    print(f"🔍 Evaluating action sequence with horizon {horizon}...")
     
-    # Prepare initial observation
-    initial_obs = {
-        'state': np.stack([initial_state]),
-        'agentview_image': np.stack([initial_agentview]),
-        'robot0_eye_in_hand_image': np.stack([initial_eye_in_hand]),
-        'is_first': np.stack([np.array([1.0], dtype=np.float32)]),
-        'is_last': np.stack([np.array([0.0], dtype=np.float32)]),
-        'is_terminal': np.stack([np.array([0.0], dtype=np.float32)])
+    # Initialize state
+    current_obs = initial_obs.copy()
+    
+    # Preprocess observation for world model
+    obs_dreamer = {k: np.expand_dims(v, axis=1) for k, v in current_obs.items()}
+    obs_dreamer = world_model._wm.preprocess(obs_dreamer)
+    embed = world_model._wm.encoder(obs_dreamer)
+    embed = embed.squeeze(1)
+    
+    # Initialize latent state
+    latent, _ = world_model._wm.dynamics.obs_step(
+        None, None, embed, torch.tensor(current_obs["is_first"], device=world_model._config.device, dtype=torch.float32)
+    )
+    
+    # Get initial features
+    feat = world_model._wm.dynamics.get_feat(latent)
+    
+    # Initialize trajectory storage
+    trajectory = {
+        'states': [latent],
+        'features': [feat],
+        'actions': [],
+        'rewards': [],
+        'continuations': []
     }
     
-    # Simulate the action sequence through the world model
-    with torch.no_grad():
-        # Initialize state
-        state_var = None
-        current_obs = initial_obs.copy()
+    # Simulate action sequence with SAILOR's reward calculation
+    G, discount = 0, 1
+    total_reward = 0
+    mean_reward = 0
+    final_reward = 0
+    
+    # Get MPPI config parameters (use defaults if not available)
+    uncertainty_cost = getattr(world_model._config.mppi, 'uncertainty_cost', 0.0)
+    action_l2_cost = getattr(world_model._config.mppi, 'action_l2_cost', 0.0)
+    mppi_discount = getattr(world_model._config.mppi, 'discount', 0.99)
+    action_dim = world_model._config.num_actions
+    
+    print(f"⚙️  Using MPPI parameters: uncertainty_cost={uncertainty_cost}, action_l2_cost={action_l2_cost}, discount={mppi_discount}")
+    
+    for i, action in enumerate(action_sequence):
+        action_tensor = torch.tensor(action, device=world_model._config.device, dtype=torch.float32).unsqueeze(0)
         
-        # Track trajectory
-        trajectory = {
-            'states': [initial_state],
-            'rewards': [],
-            'latents': [],
-            'features': []
-        }
+        # Update latent state
+        is_first_tensor = torch.tensor(current_obs["is_first"], device=world_model._config.device, dtype=torch.float32)
+        latent, _ = world_model._wm.dynamics.obs_step(latent, action_tensor, embed, is_first_tensor)
+        feat = world_model._wm.dynamics.get_feat(latent)
         
-        total_reward = 0.0
+        # Get reward using SAILOR's method
+        reward = world_model._wm.get_reward(feat).mode()
         
-        for i, action in enumerate(action_sequence):
-            # Convert action to tensor with correct dtype
-            action_tensor = torch.tensor(action, device=world_model._config.device, dtype=torch.float32).unsqueeze(0)
-            
-            # Get next state using world model dynamics
-            # First encode current observation
-            obs_dreamer = {k: np.expand_dims(v, axis=1) for k, v in current_obs.items()}
-            obs_dreamer = world_model._wm.preprocess(obs_dreamer)
-            embed = world_model._wm.encoder(obs_dreamer)
-            embed = embed.squeeze(1)
-            
-            # Step through dynamics
-            if state_var is None:
-                latent = action = None
-            else:
-                latent, action = state_var
-            
-            # Convert is_first to tensor
-            is_first_tensor = torch.tensor(current_obs["is_first"], device=world_model._config.device)
-            
-            latent, _ = world_model._wm.dynamics.obs_step(
-                latent, action_tensor, embed, is_first_tensor
-            )
-            
-            # Get features and reward
-            feat = world_model._wm.dynamics.get_feat(latent)
-            reward = world_model._wm.get_reward(feat).mode()
-            
-            # Update state
-            state_var = (latent, action_tensor)
-            
-            # Store trajectory info
-            trajectory['states'].append(feat.cpu().numpy().squeeze())
-            trajectory['rewards'].append(reward.cpu().numpy().squeeze())
-            trajectory['latents'].append({k: v.cpu().numpy().squeeze() for k, v in latent.items()})
-            trajectory['features'].append(feat.cpu().numpy().squeeze())
-            
-            total_reward += reward.cpu().numpy().squeeze()
-            
-            # Update observation for next step (simplified - in reality we'd need to decode images)
-            current_obs['is_first'] = np.stack([np.array([0.0], dtype=np.float32)])
-            if i == len(action_sequence) - 1:
-                current_obs['is_last'] = np.stack([np.array([1.0], dtype=np.float32)])
+        # Get continuation probability
+        cont = world_model._wm.heads["cont"](feat).mean
         
-        # Calculate evaluation metrics
-        evaluation = {
-            'total_reward': float(total_reward),
-            'mean_reward': float(np.mean(trajectory['rewards'])),
-            'std_reward': float(np.std(trajectory['rewards'])),
-            'final_reward': float(trajectory['rewards'][-1]) if trajectory['rewards'] else 0.0,
-            'trajectory_length': len(action_sequence),
-            'action_sequence_mean': float(np.mean(action_sequence)),
-            'action_sequence_std': float(np.std(action_sequence)),
-            'action_sequence_norm': float(np.linalg.norm(action_sequence, axis=1).mean())
-        }
+        # Calculate total action (base + residual, clamped)
+        total_action = torch.clamp(action_tensor, -1, 1)
         
-        print(f"    📊 Total Reward: {evaluation['total_reward']:.4f}")
-        print(f"    📊 Mean Reward: {evaluation['mean_reward']:.4f}")
-        print(f"    📊 Final Reward: {evaluation['final_reward']:.4f}")
+        # Add to discounted return
+        G += discount * reward
         
-        return evaluation, trajectory
+        # Uncertainty cost (if enabled)
+        if uncertainty_cost > 0:
+            try:
+                q_std = world_model._task_behavior.value.get_std(feat)
+                G -= discount * uncertainty_cost * q_std
+            except:
+                print("⚠️  Could not compute uncertainty cost, skipping...")
+        
+        # Action L2 cost (if enabled)
+        if action_l2_cost > 0:
+            act_norm = torch.norm(total_action, dim=-1)[:, None] / action_dim
+            G -= discount * action_l2_cost * act_norm
+        
+        # Update discount with continuation
+        discount *= mppi_discount * cont
+        
+        # Store trajectory
+        trajectory['states'].append(latent)
+        trajectory['features'].append(feat)
+        trajectory['actions'].append(action_tensor)
+        trajectory['rewards'].append(reward)
+        trajectory['continuations'].append(cont)
+        
+        # Update observation for next step
+        current_obs["is_first"] = np.array([0.0], dtype=np.float32)
+        if i == len(action_sequence) - 1:
+            current_obs["is_last"] = np.array([1.0], dtype=np.float32)
+    
+    # Final value estimation (like SAILOR does)
+    try:
+        final_value = G + discount * world_model._task_behavior.value(feat).mode()
+        if uncertainty_cost > 0:
+            try:
+                q_std = world_model._task_behavior.value.get_std(feat)
+                final_value -= discount * uncertainty_cost * q_std
+            except:
+                print("⚠️  Could not compute final uncertainty cost, skipping...")
+    except:
+        print("⚠️  Could not compute final value, using simple reward sum")
+        final_value = G
+    
+    # Calculate metrics
+    total_reward = final_value.item()
+    mean_reward = total_reward / horizon if horizon > 0 else 0
+    final_reward = trajectory['rewards'][-1].item() if trajectory['rewards'] else 0
+    
+    print(f"📊 SAILOR-style evaluation:")
+    print(f"   Total Reward (G + final_value): {total_reward:.4f}")
+    print(f"   Mean Reward: {mean_reward:.4f}")
+    print(f"   Final Step Reward: {final_reward:.4f}")
+    print(f"   Final Discount: {discount.item():.4f}")
+    
+    return {
+        'total_reward': total_reward,
+        'mean_reward': mean_reward,
+        'final_reward': final_reward,
+        'trajectory': trajectory,
+        'final_discount': discount.item()
+    }
 
 
 def main():
@@ -320,7 +377,7 @@ def main():
     # Configuration
     episode_id = "demo_66"
     timesteps = [0, 50, 121]
-    oracle_model_dir = "models/768"  # Use 384 as oracle (better than 256)
+    oracle_model_dir = "models/768"  # Use 768 as oracle (better than 256)
     
     # Load predictions
     predictions_path = f"tts/predictions_{episode_id}.json"
@@ -345,8 +402,8 @@ def main():
     episode = episodes[episode_id]
     print(f"✅ Loaded episode {episode_id} with {len(episode['state'])} timesteps")
     
-    # Load oracle world model
-    oracle_model = load_oracle_world_model(oracle_model_dir)
+    # Load oracle world model (use CPU for compatibility)
+    oracle_model = load_oracle_world_model(oracle_model_dir, device="cpu")
     
     # Evaluate each prediction
     results = {}
@@ -360,13 +417,27 @@ def main():
             action_sequence = np.array(prediction_data['action_sequence'])
             
             print(f"  🎯 Timestep {timestep}...")
-            evaluation, trajectory = evaluate_action_sequence(
-                oracle_model, episode, timestep, action_sequence
+            
+            # Get initial observation for this timestep
+            initial_state = episode['state'][timestep].astype(np.float32)
+            initial_agentview = episode['agentview_image'][timestep].astype(np.uint8)
+            initial_eye_in_hand = episode['robot0_eye_in_hand_image'][timestep].astype(np.uint8)
+            
+            initial_obs = {
+                'state': np.stack([initial_state]),
+                'agentview_image': np.stack([initial_agentview]),
+                'robot0_eye_in_hand_image': np.stack([initial_eye_in_hand]),
+                'is_first': np.stack([np.array([1.0], dtype=np.float32)]),
+                'is_last': np.stack([np.array([0.0], dtype=np.float32)]),
+                'is_terminal': np.stack([np.array([0.0], dtype=np.float32)])
+            }
+            
+            evaluation = evaluate_action_sequence(
+                oracle_model, action_sequence, initial_obs
             )
             
             results[model_name][timestep_key] = {
-                'evaluation': evaluation,
-                'trajectory': trajectory
+                'evaluation': evaluation
             }
     
     # Save results
@@ -383,7 +454,8 @@ def main():
         print(f"  {model_name}:")
         for timestep_key, result in model_results.items():
             eval_data = result['evaluation']
-            print(f"    {timestep_key}: Total Reward = {eval_data['total_reward']:.4f}")
+            timestep = int(timestep_key.split('_')[1])
+            print(f"    timestep_{timestep}: Total Reward = {eval_data['total_reward']:.4f}")
 
 
 if __name__ == "__main__":
