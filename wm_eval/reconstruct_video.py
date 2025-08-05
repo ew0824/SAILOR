@@ -188,10 +188,18 @@ def main():
                 network_size = 384
                 cnn_depth = 24
                 dyn_discrete = 24
+            elif "512" in checkpoint_path:
+                network_size = 512
+                cnn_depth = 32
+                dyn_discrete = 32
             elif "768" in checkpoint_path:
                 network_size = 768
                 cnn_depth = 48
                 dyn_discrete = 48
+            elif "1024" in checkpoint_path:
+                network_size = 1024
+                cnn_depth = 64
+                dyn_discrete = 64
             else:
                 # Default to 256
                 network_size = 256

@@ -7,6 +7,7 @@ Updated with new checkpoints: 256_r4, 768_r3 (no 384_r4)
 """
 
 import json
+import os
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.interpolate import interp1d
@@ -35,11 +36,23 @@ def load_quality_metrics():
             'color': '#ff7f0e',  # Orange
             'marker': 's'
         },
+        '512': {
+            'checkpoints': ['r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'],
+            'sailor_performance': [0.3, 0.3, 0.4, 0.4, 0.58, 0.5, 0.56, 0.62, 0.58, 0.5], 
+            'color': '#2ca02c',  # Green
+            'marker': '^'
+        },
         '768': {
             'checkpoints': ['r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'],
             'sailor_performance': [0.34, 0.34, 0.42, 0.44, 0.54, 0.56, 0.54, 0.58, 0.62, 0.62], 
-            'color': '#2ca02c',  # Green
-            'marker': '^'
+            'color': '#d62728',  # Red
+            'marker': 's'
+        },
+        '1024': {
+            'checkpoints': ['r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'],
+            'sailor_performance': [0.34, 0.38, 0.46, 0.46, 0.46, 0.54, 0.54, 0.6, 0.6, 0.6], 
+            'color': '#9467bd',  # Purple
+            'marker': 'D'
         }
     }
     
@@ -56,7 +69,10 @@ def load_quality_metrics():
         }
         
         for checkpoint in config['checkpoints']:
+            # Try both with and without trailing comma
             file_path = f"../results/{network_size}/{checkpoint}/quality_metrics.json"
+            if not os.path.exists(file_path):
+                file_path = f"../results/{network_size}/{checkpoint},/quality_metrics.json"
             
             try:
                 with open(file_path, 'r') as f:
@@ -124,7 +140,9 @@ def plot_comprehensive_correlation():
     network_labels = {
         '256': 'd=256',
         '384': 'd=384', 
-        '768': 'd=768'
+        '512': 'd=512',
+        '768': 'd=768',
+        '1024': 'd=1024'
     }
     
     for idx, (metric_key, title, ylabel) in enumerate(metrics):
