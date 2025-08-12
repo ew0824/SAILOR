@@ -488,6 +488,22 @@ def run_episode_inference(model, config, resolution='high', episode_seed=0, save
             timestamp = time.strftime("%Y%m%d_%H%M%S")
             output_dir = Path(f"scratch_dir/temporal/{resolution}")
             output_dir.mkdir(parents=True, exist_ok=True)
+            # Capture initial frame from observation (align with run_inference)
+            if "agentview_image" in obs:
+                cam0 = obs.get("agentview_image")
+                cam1 = obs.get("robot0_eye_in_hand_image")
+                if isinstance(cam0, torch.Tensor):
+                    cam0 = cam0.cpu().numpy()
+                if cam1 is not None and isinstance(cam1, torch.Tensor):
+                    cam1 = cam1.cpu().numpy()
+                if cam1 is not None:
+                    try:
+                        frame0 = np.concatenate([cam0, cam1], axis=-2 if cam0.ndim==4 else 1) if cam0.ndim==4 else np.concatenate([cam0, cam1], axis=1)
+                    except Exception:
+                        frame0 = cam0
+                else:
+                    frame0 = cam0
+                frames.append(frame0)
         
         # Run episode
         while step < config.time_limit:
@@ -500,6 +516,23 @@ def run_episode_inference(model, config, resolution='high', episode_seed=0, save
                 episode_eval_calls += model._task_behavior.last_eval_calls
             # Reset for next step
             model._task_behavior.last_eval_calls = 0
+            
+            # Record video frames from observation (before stepping)
+            if save_video and "agentview_image" in obs:
+                cam0 = obs.get("agentview_image")
+                cam1 = obs.get("robot0_eye_in_hand_image")
+                if isinstance(cam0, torch.Tensor):
+                    cam0 = cam0.cpu().numpy()
+                if cam1 is not None and isinstance(cam1, torch.Tensor):
+                    cam1 = cam1.cpu().numpy()
+                if cam1 is not None:
+                    try:
+                        frame = np.concatenate([cam0, cam1], axis=-2 if cam0.ndim==4 else 1) if cam0.ndim==4 else np.concatenate([cam0, cam1], axis=1)
+                    except Exception:
+                        frame = cam0
+                else:
+                    frame = cam0
+                frames.append(frame)
             
             # Handle different action formats (like run_inference.py does)
             if isinstance(action_dict, dict):
@@ -519,15 +552,6 @@ def run_episode_inference(model, config, resolution='high', episode_seed=0, save
             episode_reward += reward
             step += 1
             
-            # Record frame for video
-            if save_video and hasattr(env, 'render'):
-                try:
-                    frame = env.render(mode='rgb_array')
-                    if frame is not None:
-                        frames.append(frame)
-                except Exception as e:
-                    cprint(f"Warning: Could not render frame: {e}", "yellow")
-            
             # Check success (like run_inference.py does)
             if info.get("success", False):
                 episode_success = True
@@ -538,10 +562,24 @@ def run_episode_inference(model, config, resolution='high', episode_seed=0, save
         # Save video if requested
         if save_video and frames:
             try:
-                video_filename = f"episode_{episode_seed}_{timestamp}.mp4"
+                status = 'succ' if episode_success else 'fail'
+                ext = 'gif' if getattr(config, 'video_format', None) == 'gif' else 'mp4'
+                video_filename = f"episode_{episode_seed}_{status}_{timestamp}.{ext}"
                 video_path = output_dir / video_filename
                 frames_array = np.array(frames)
-                imageio.mimwrite(str(video_path), frames_array, fps=30, codec="libx264", format="mp4", quality=10)
+                # Match run_inference.py handling
+                if len(frames_array.shape) == 5:
+                    # (T, B, H, W, C) -> remove batch dim
+                    frames_array = frames_array.squeeze(1)
+                elif len(frames_array.shape) != 4:
+                    cprint(f"Warning: Unexpected frame shape {frames_array.shape}, skipping video save", "yellow")
+                else:
+                    pass
+                frames_array = np.clip(frames_array, 0, 255).astype(np.uint8)
+                if ext == 'gif':
+                    imageio.mimsave(str(video_path), frames_array, fps=30)
+                else:
+                    imageio.mimwrite(str(video_path), frames_array, fps=30, codec="libx264", format="mp4", quality=10)
                 cprint(f"Saved video to: {video_path}", "green")
             except Exception as e:
                 cprint(f"Warning: Could not save video: {e}", "yellow")
@@ -574,6 +612,7 @@ def main():
     parser.add_argument('--device', type=str, default='cuda:0', help='Device to use')
     parser.add_argument('--output', type=str, help='Output JSON file for results')
     parser.add_argument('--save_video', action='store_true', help='Save video recordings of episodes')
+    parser.add_argument('--video_format', type=str, choices=['mp4', 'gif'], default='mp4', help='Video format to save (mp4 or gif)')
     
     args = parser.parse_args()
     
@@ -582,6 +621,8 @@ def main():
     
     # Set task in config
     model._config.task = args.task
+    # Propagate video format into config for downstream use
+    model._config.video_format = args.video_format
     
     # Add missing config attributes needed for environment creation
     if not hasattr(model._config, 'shape_rewards'):
