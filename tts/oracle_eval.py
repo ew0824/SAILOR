@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Oracle Evaluation for Speculative Decoding
+Oracle Evaluation for Test Time Scaling
 Evaluates predicted action sequences using a "better" model's world model as an oracle.
 Uses SAILOR's sophisticated reward calculation method.
 """
