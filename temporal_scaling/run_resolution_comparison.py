@@ -276,7 +276,7 @@ def create_comparison_plots(results_data):
     
     # Save the plot
     timestamp = time.strftime("%Y%m%d_%H%M%S")
-    plot_filename = f"resolution_comparison_{timestamp}.png"
+    plot_filename = f"temporal_scaling/resolution_comparison_{timestamp}.png"
     plt.savefig(plot_filename, dpi=300, bbox_inches='tight')
     cprint(f"📈 Plot saved as: {plot_filename}", "green")
     
@@ -329,7 +329,7 @@ def create_summary_table(results_data):
     
     # Save table to CSV
     timestamp = time.strftime("%Y%m%d_%H%M%S")
-    csv_filename = f"resolution_summary_{timestamp}.csv"
+    csv_filename = f"temporal_scaling/resolution_summary_{timestamp}.csv"
     df.to_csv(csv_filename, index=False)
     cprint(f"📊 Summary saved as: {csv_filename}", "green")
     

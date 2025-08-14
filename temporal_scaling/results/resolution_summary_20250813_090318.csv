@@ -1,0 +1,5 @@
+Resolution,Success Rate (%),Avg Reward,Steps/Sec,Efficiency,Eval Calls/Step
+high,25.0,-166.7,22.0,0.060,17.0
+med-high,25.0,-167.2,22.5,0.090,11.0
+med,20.0,-172.3,26.4,0.140,7.0
+low,10.0,-183.6,27.3,0.330,3.0

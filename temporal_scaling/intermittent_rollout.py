@@ -51,6 +51,34 @@ def make_env(config):
             done_mode=config.done_mode,
             datadir=config.datadir,
         )
+        # Optional: recover env_meta from demo file if requested
+        if getattr(config, 'use_demo_envmeta', False):
+            try:
+                from robomimic.utils.file_utils import get_env_metadata_from_dataset as get_meta
+                from pathlib import Path
+                demo_path = Path(config.datadir) / task / 'ph' / 'demo_v141.hdf5'
+                if demo_path.exists():
+                    env_meta = get_meta(dataset_path=str(demo_path))
+                    print(f"[EnvSetup] recovered env_meta from demo: {demo_path}")
+            except Exception as e:
+                print(f"[EnvSetup] warning: failed to recover env_meta from demo ({e})")
+
+        # Optional: force robot override
+        force_robot = getattr(config, 'force_robot', None)
+        if force_robot:
+            try:
+                env_meta.setdefault('env_kwargs', {})
+                env_meta['env_kwargs']['robots'] = [force_robot]
+                print(f"[EnvSetup] force_robot override applied: {force_robot}")
+            except Exception as e:
+                print(f"[EnvSetup] warning: failed to apply force_robot override ({e})")
+        try:
+            env_name = env_meta.get("env_name")
+            robots = env_meta.get("env_kwargs", {}).get("robots")
+        except Exception:
+            env_name, robots = None, None
+        print(f"[EnvSetup] suite={suite}, task={task}, dataset_path={dataset_path}")
+        print(f"[EnvSetup] env_name={env_name}, robots={robots}")
         shape_meta = create_shape_meta(img_size=config.image_size, include_state=True)
 
         shape_rewards = config.shape_rewards
@@ -75,6 +103,7 @@ def make_env(config):
             task=task,
             suite=suite,
         )
+        print(f"[EnvSetup] suite={suite}, task={task} (robocasa)")
         env = wrappers.TimeLimit(env, duration=config.time_limit)
         env = wrappers.SelectAction(env, key="action")
         env = wrappers.UUID(env)
@@ -83,6 +112,7 @@ def make_env(config):
         from environments.maniskill.utils import make_maniskill_env
 
         env = make_maniskill_env(config, suite=suite, task=task)
+        print(f"[EnvSetup] suite={suite}, task={task} (maniskill)")
         env = wrappers.UUID(env)
 
     else:
@@ -438,166 +468,161 @@ def load_model(model_dir: str, device: str = "cuda:0"):
     return model
 
 
-def run_episode_inference(model, config, resolution='high', episode_seed=0, save_video=False):
-    """Run inference on a single episode with live environment"""
-    # Monkey patch the MPPI method for intermittent evaluation
-    # Check if the model is compiled
+def run_episodes_parallel(model, config, resolution='high', start_seed=0, num_episodes=5, save_video=False):
+    """Run multiple episodes in parallel using ConcurrentEnvs (num_envs at a time)."""
+    from environments.concurrent_envs import ConcurrentEnvs
+    from sailor.policies.residual_policy import ResidualAgent
+
+    # Monkey patch MPPI like single-episode path
     if hasattr(model._task_behavior, '_orig_mod'):
-        # Model is compiled, patch the original module
         original_mppi_actions = model._task_behavior._orig_mod.mppi_actions
         model._task_behavior._orig_mod.intermittent_resolution = resolution
         model._task_behavior._orig_mod.mppi_actions = types.MethodType(intermittent_mppi_actions, model._task_behavior._orig_mod)
-        print(f"DEBUG: Monkey patched compiled model's _orig_mod.mppi_actions for resolution {resolution}")
     else:
-        # Model is not compiled, patch directly
         original_mppi_actions = model._task_behavior.mppi_actions
         model._task_behavior.intermittent_resolution = resolution
         model._task_behavior.mppi_actions = types.MethodType(intermittent_mppi_actions, model._task_behavior)
-        print(f"DEBUG: Monkey patched mppi_actions for resolution {resolution}")
-    
+
+    results = []
     try:
-        # Create environment (like run_inference.py does)
-        from environments.concurrent_envs import ConcurrentEnvs
-        import environments.wrappers as wrappers
-        import sailor.dreamer.tools as tools
-        
-        # Set seed for deterministic evaluation
-        tools.set_seed_everywhere(episode_seed)
-        
-        # Create single environment
-        env = ConcurrentEnvs(config=config, env_make=make_env, num_envs=1)
-        
-        # Create MPPI agent (like run_inference.py does)
-        from sailor.policies.residual_policy import ResidualAgent
-        mppi_agent = ResidualAgent(agent=model, add_acts=True)
-        
-        # Reset environment
-        obs = env.reset()
-        mppi_agent.reset()
-        
-        episode_reward = 0
-        episode_success = False
-        step = 0
-        episode_eval_calls = 0
-        episode_planning_steps = 0
-        
-        # Video recording
-        frames = []
-        if save_video:
-            # Create output directory
-            timestamp = time.strftime("%Y%m%d_%H%M%S")
-            output_dir = Path(f"scratch_dir/temporal/{resolution}")
-            output_dir.mkdir(parents=True, exist_ok=True)
-            # Capture initial frame from observation (align with run_inference)
-            if "agentview_image" in obs:
-                cam0 = obs.get("agentview_image")
-                cam1 = obs.get("robot0_eye_in_hand_image")
-                if isinstance(cam0, torch.Tensor):
-                    cam0 = cam0.cpu().numpy()
-                if cam1 is not None and isinstance(cam1, torch.Tensor):
-                    cam1 = cam1.cpu().numpy()
-                if cam1 is not None:
+        remaining = num_episodes
+        global_ep_idx = 0
+        while remaining > 0:
+            batch_envs = min(getattr(config, 'num_envs', 1), remaining)
+            # Seed deterministically for this batch
+            tools.set_seed_everywhere(start_seed + global_ep_idx)
+
+            envs = ConcurrentEnvs(config=config, env_make=make_env, num_envs=batch_envs)
+            mppi_agent = ResidualAgent(agent=model, add_acts=True)
+
+            obs = envs.reset()
+            mppi_agent.reset()
+
+            # Per-env trackers
+            steps = np.zeros(batch_envs, dtype=np.int32)
+            rewards = np.zeros(batch_envs, dtype=np.float32)
+            successes = np.zeros(batch_envs, dtype=bool)
+            done_flags = np.zeros(batch_envs, dtype=bool)
+            eval_calls = np.zeros(batch_envs, dtype=np.int32)
+            planning_steps = np.zeros(batch_envs, dtype=np.int32)
+
+            # Video buffers per env
+            frames = [[] for _ in range(batch_envs)] if save_video else None
+            timestamp = time.strftime("%Y%m%d_%H%M%S") if save_video else None
+            output_dir = Path(f"scratch_dir/temporal/{resolution}") if save_video else None
+            if save_video:
+                output_dir.mkdir(parents=True, exist_ok=True)
+                # initial frames from obs
+                if "agentview_image" in obs:
+                    cam0 = obs.get("agentview_image")
+                    cam1 = obs.get("robot0_eye_in_hand_image")
+                    if isinstance(cam0, torch.Tensor):
+                        cam0 = cam0.cpu().numpy()
+                    if cam1 is not None and isinstance(cam1, torch.Tensor):
+                        cam1 = cam1.cpu().numpy()
+                    for i in range(batch_envs):
+                        f0 = cam0[i]
+                        if cam1 is not None:
+                            try:
+                                f0 = np.concatenate([cam0[i], cam1[i]], axis=1)
+                            except Exception:
+                                f0 = cam0[i]
+                        frames[i].append(f0)
+
+            # Rollout
+            while (not np.all(done_flags)) and (np.max(steps) < config.time_limit):
+                action_dict = mppi_agent.get_action(obs)
+                planning_steps[~done_flags] += 1
+
+                # Retrieve eval_calls from proper module (compiled or not)
+                tb = model._task_behavior._orig_mod if hasattr(model._task_behavior, '_orig_mod') else model._task_behavior
+                if hasattr(tb, 'last_eval_calls'):
+                    eval_inc = int(getattr(tb, 'last_eval_calls', 0))
+                    eval_calls[~done_flags] += eval_inc
+                    tb.last_eval_calls = 0
+
+                # Record frames from obs before stepping
+                if save_video and "agentview_image" in obs:
+                    cam0 = obs.get("agentview_image")
+                    cam1 = obs.get("robot0_eye_in_hand_image")
+                    if isinstance(cam0, torch.Tensor):
+                        cam0 = cam0.cpu().numpy()
+                    if cam1 is not None and isinstance(cam1, torch.Tensor):
+                        cam1 = cam1.cpu().numpy()
+                    for i in range(batch_envs):
+                        if done_flags[i]:
+                            continue
+                        fi = cam0[i]
+                        if cam1 is not None:
+                            try:
+                                fi = np.concatenate([cam0[i], cam1[i]], axis=1)
+                            except Exception:
+                                fi = cam0[i]
+                        frames[i].append(fi)
+
+                # Build action array
+                if isinstance(action_dict, dict):
+                    if "base_action" in action_dict and "residual_action" in action_dict:
+                        action = np.clip(action_dict["base_action"] + action_dict["residual_action"], -1, 1)
+                    else:
+                        # get first value, ensure shape (E, A)
+                        first = action_dict.get("action", list(action_dict.values())[0])
+                        action = np.clip(first, -1, 1)
+                else:
+                    action = np.clip(action_dict, -1, 1)
+
+                obs, reward, done, info = envs.step(action)
+
+                # Update trackers
+                for i in range(batch_envs):
+                    if done_flags[i]:
+                        continue
+                    rewards[i] += float(reward[i])
+                    steps[i] += 1
+                    if bool(info["success"][i]):
+                        successes[i] = True
+                    if bool(done[i]):
+                        done_flags[i] = True
+
+            # Save per-env results and videos
+            for i in range(batch_envs):
+                if save_video and len(frames[i]) > 0:
                     try:
-                        frame0 = np.concatenate([cam0, cam1], axis=-2 if cam0.ndim==4 else 1) if cam0.ndim==4 else np.concatenate([cam0, cam1], axis=1)
-                    except Exception:
-                        frame0 = cam0
-                else:
-                    frame0 = cam0
-                frames.append(frame0)
-        
-        # Run episode
-        while step < config.time_limit:
-            # Get action from MPPI policy
-            action_dict = mppi_agent.get_action(obs)
-            episode_planning_steps += 1
-            
-            # Track evaluation calls from the intermittent MPPI
-            if hasattr(model._task_behavior, 'last_eval_calls'):
-                episode_eval_calls += model._task_behavior.last_eval_calls
-            # Reset for next step
-            model._task_behavior.last_eval_calls = 0
-            
-            # Record video frames from observation (before stepping)
-            if save_video and "agentview_image" in obs:
-                cam0 = obs.get("agentview_image")
-                cam1 = obs.get("robot0_eye_in_hand_image")
-                if isinstance(cam0, torch.Tensor):
-                    cam0 = cam0.cpu().numpy()
-                if cam1 is not None and isinstance(cam1, torch.Tensor):
-                    cam1 = cam1.cpu().numpy()
-                if cam1 is not None:
-                    try:
-                        frame = np.concatenate([cam0, cam1], axis=-2 if cam0.ndim==4 else 1) if cam0.ndim==4 else np.concatenate([cam0, cam1], axis=1)
-                    except Exception:
-                        frame = cam0
-                else:
-                    frame = cam0
-                frames.append(frame)
-            
-            # Handle different action formats (like run_inference.py does)
-            if isinstance(action_dict, dict):
-                if "base_action" in action_dict and "residual_action" in action_dict:
-                    action = np.clip(
-                        action_dict["base_action"] + action_dict["residual_action"], -1, 1
-                    )
-                else:
-                    action = action_dict.get("action", list(action_dict.values())[0])
-                    action = np.clip(action, -1, 1)
-            else:
-                action = np.clip(action_dict, -1, 1)
-            
-            # Step environment
-            obs, reward, done, info = env.step(action)
-            
-            episode_reward += reward
-            step += 1
-            
-            # Check success (like run_inference.py does)
-            if info.get("success", False):
-                episode_success = True
-            
-            if done:
-                break
-        
-        # Save video if requested
-        if save_video and frames:
-            try:
-                status = 'succ' if episode_success else 'fail'
-                ext = 'gif' if getattr(config, 'video_format', None) == 'gif' else 'mp4'
-                video_filename = f"episode_{episode_seed}_{status}_{timestamp}.{ext}"
-                video_path = output_dir / video_filename
-                frames_array = np.array(frames)
-                # Match run_inference.py handling
-                if len(frames_array.shape) == 5:
-                    # (T, B, H, W, C) -> remove batch dim
-                    frames_array = frames_array.squeeze(1)
-                elif len(frames_array.shape) != 4:
-                    cprint(f"Warning: Unexpected frame shape {frames_array.shape}, skipping video save", "yellow")
-                else:
-                    pass
-                frames_array = np.clip(frames_array, 0, 255).astype(np.uint8)
-                if ext == 'gif':
-                    imageio.mimsave(str(video_path), frames_array, fps=30)
-                else:
-                    imageio.mimwrite(str(video_path), frames_array, fps=30, codec="libx264", format="mp4", quality=10)
-                cprint(f"Saved video to: {video_path}", "green")
-            except Exception as e:
-                cprint(f"Warning: Could not save video: {e}", "yellow")
-        
-        return {
-            'steps': step,
-            'reward': float(episode_reward),
-            'success': episode_success,
-            'eval_calls': episode_eval_calls,
-            'planning_steps': episode_planning_steps
-        }
-    
+                        status = 'succ' if successes[i] else 'fail'
+                        ext = 'gif' if getattr(config, 'video_format', 'mp4') == 'gif' else 'mp4'
+                        video_filename = f"{resolution}_episode_{global_ep_idx + i}_{status}_{timestamp}.{ext}"
+                        video_path = output_dir / video_filename
+                        fa = np.array(frames[i])
+                        if len(fa.shape) == 5:
+                            fa = fa.squeeze(1)
+                        elif len(fa.shape) != 4:
+                            cprint(f"Warning: Unexpected frame shape {fa.shape}, skipping video save", "yellow")
+                        fa = np.clip(fa, 0, 255).astype(np.uint8)
+                        if ext == 'gif':
+                            imageio.mimsave(str(video_path), fa, fps=30)
+                        else:
+                            imageio.mimwrite(str(video_path), fa, fps=30, codec="libx264", format="mp4", quality=10)
+                    except Exception as e:
+                        cprint(f"Warning: Could not save video for env {i}: {e}", "yellow")
+
+                results.append({
+                    'steps': int(steps[i]),
+                    'reward': float(rewards[i]),
+                    'success': bool(successes[i]),
+                    'eval_calls': int(eval_calls[i]),
+                    'planning_steps': int(planning_steps[i])
+                })
+
+            global_ep_idx += batch_envs
+            remaining -= batch_envs
+
+        return results
     finally:
         # Restore original MPPI method
-        model._task_behavior.mppi_actions = original_mppi_actions
-
-
-
+        if hasattr(model._task_behavior, '_orig_mod'):
+            model._task_behavior._orig_mod.mppi_actions = original_mppi_actions
+        else:
+            model._task_behavior.mppi_actions = original_mppi_actions
 
 
 def main():
@@ -613,6 +638,8 @@ def main():
     parser.add_argument('--output', type=str, help='Output JSON file for results')
     parser.add_argument('--save_video', action='store_true', help='Save video recordings of episodes')
     parser.add_argument('--video_format', type=str, choices=['mp4', 'gif'], default='mp4', help='Video format to save (mp4 or gif)')
+    parser.add_argument('--use_demo_envmeta', action='store_true', help='Recover env meta (env_name, robots, etc.) from demo_v141.hdf5')
+    parser.add_argument('--force_robot', type=str, help='Override robot model used by the environment (e.g., Panda)')
     
     args = parser.parse_args()
     
@@ -645,59 +672,62 @@ def main():
         resolutions = [x.strip() for x in args.resolutions.split(",")]
     else:
         resolutions = ['high']  # default
-    
+
     print(f"\n🎯 Testing resolutions: {resolutions}")
     print(f"📊 Episodes: {args.num_episodes}")
-    
+
     results = {}
-    
+
     for resolution in resolutions:
         cprint(f"\n🔄 Testing resolution: {resolution}", "cyan")
-        resolution_results = []
-        
-        for ep_idx in range(args.num_episodes):
-            print(f"  Episode {ep_idx + 1}/{args.num_episodes}")
-            
-            # Run inference with live environment
-            episode_result = run_episode_inference(model, model._config, resolution, ep_idx, args.save_video)
-            resolution_results.append(episode_result)
-            
-            cprint(f"    Steps: {episode_result['steps']}, "
-                  f"Eval Calls: {episode_result['eval_calls']}, "
-                  f"Reward: {episode_result['reward']:.2f}, "
-                  f"Success: {episode_result['success']}", "white")
-        
+        # Run in parallel batches using configured num_envs
+        _t0 = time.time()
+        batch_results = run_episodes_parallel(
+            model=model,
+            config=model._config,
+            resolution=resolution,
+            start_seed=0,
+            num_episodes=args.num_episodes,
+            save_video=args.save_video,
+        )
+        elapsed = time.time() - _t0
+
+        # Print per-episode
+        for idx, epres in enumerate(batch_results):
+            cprint(f"    Ep {idx+1}: Steps: {epres['steps']}, Eval Calls: {epres['eval_calls']}, Reward: {epres['reward']:.2f}, Success: {epres['success']}", "white")
+
         # Aggregate results
-        total_steps = sum(r['steps'] for r in resolution_results)
-        total_eval_calls = sum(r['eval_calls'] for r in resolution_results)
-        avg_reward = np.mean([r['reward'] for r in resolution_results])
-        success_rate = np.mean([r['success'] for r in resolution_results])
-        total_planning_steps = sum(r['planning_steps'] for r in resolution_results)
-        
+        total_steps = sum(r['steps'] for r in batch_results)
+        total_eval_calls = sum(r['eval_calls'] for r in batch_results)
+        avg_reward = float(np.mean([r['reward'] for r in batch_results])) if batch_results else 0.0
+        success_rate = float(np.mean([r['success'] for r in batch_results])) if batch_results else 0.0
+        total_planning_steps = sum(r['planning_steps'] for r in batch_results)
         efficiency = total_planning_steps / total_eval_calls if total_eval_calls > 0 else 0
-        
+        steps_per_sec = total_steps / elapsed if elapsed > 0 else 0
+
         results[resolution] = {
-            'episodes': resolution_results,
+            'episodes': batch_results,
             'summary': {
                 'total_steps': total_steps,
                 'total_eval_calls': total_eval_calls,
                 'total_planning_steps': total_planning_steps,
                 'avg_reward': float(avg_reward),
                 'success_rate': float(success_rate),
-                'efficiency': float(efficiency)
+                'efficiency': float(efficiency),
+                'elapsed_sec': float(elapsed),
+                'steps_per_sec': float(steps_per_sec),
             }
         }
-        
-        cprint(f"  📈 Summary - Avg Reward: {avg_reward:.2f}, "
-              f"Success Rate: {success_rate:.2%}, "
-              f"Efficiency: {efficiency:.2f}", "green")
-    
+
+        cprint(f"  ⏱ Time: {elapsed:.2f}s, Steps/s: {steps_per_sec:.1f}", "cyan")
+        cprint(f"  📈 Summary - Avg Reward: {avg_reward:.2f}, Success Rate: {success_rate:.2%}, Efficiency: {efficiency:.2f}", "green")
+
     # Save results if output file specified
     if args.output:
         with open(args.output, 'w') as f:
             json.dump(results, f, indent=2)
         print(f"\n💾 Results saved to {args.output}")
-    
+
     print("\n✅ Intermittent rollout evaluation complete!")
 
 
