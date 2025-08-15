@@ -193,7 +193,7 @@ class SAILORInference:
         """Setup output directory for saving results"""
         # Create output directory structure similar to existing eval code
         timestamp = time.strftime("%Y%m%d_%H%M%S")
-        self.output_dir = pathlib.Path(f"scratch_dir/inference_results/{self.config.task}/{timestamp}")
+        self.output_dir = pathlib.Path(f"inference/scratch_results/{self.config.task}/{timestamp}")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         
         # Create subdirectories
