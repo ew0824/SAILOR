@@ -1,0 +1,55 @@
+{
+  "experiment_info": {
+    "task": "robomimic__can",
+    "model_path": "models/512",
+    "episodes_per_resolution": 50,
+    "resolutions_tested": ["high", "med-high", "med", "low"],
+    "timestamp": "20250816"
+  },
+  "results": [
+    {
+      "resolution": "high",
+      "success_rate": 0.60,
+      "eval_calls": 17,
+      "wall_time": 574.6,
+      "speedup": 1.0,
+      "eval_reduction": 0.0,
+      "efficiency": 0.0353,
+      "avg_reward": -119.60227315629905,
+      "episode_length": 142.24
+    },
+    {
+      "resolution": "med-high",
+      "success_rate": 0.58,
+      "eval_calls": 11,
+      "wall_time": 522.7,
+      "speedup": 1.10,
+      "eval_reduction": 0.353,
+      "efficiency": 0.0527,
+      "avg_reward": -121.96621467413259,
+      "episode_length": 143.95999999999998
+    },
+    {
+      "resolution": "med",
+      "success_rate": 0.58,
+      "eval_calls": 7,
+      "wall_time": 492.6,
+      "speedup": 1.17,
+      "eval_reduction": 0.588,
+      "efficiency": 0.0829,
+      "avg_reward": -121.54953510595388,
+      "episode_length": 143.54000000000002
+    },
+    {
+      "resolution": "low",
+      "success_rate": 0.58,
+      "eval_calls": 3,
+      "wall_time": 496.3,
+      "speedup": 1.16,
+      "eval_reduction": 0.824,
+      "efficiency": 0.1933,
+      "avg_reward": -122.40937093356497,
+      "episode_length": 144.64
+    }
+  ]
+}

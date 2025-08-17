@@ -1,6 +1,0 @@
-Resolution,Success Rate,Avg Reward,Eval Efficiency,Execution Time,Theoretical Speedup,Status
-HIGH,10.0%,-184.65,0.0,811.1s,1.0x,✅ Success
-MED-HIGH,10.0%,-184.58,0.0,791.3s,2.0x,✅ Success
-MED,10.0%,-184.79,0.0,796.0s,4.0x,✅ Success
-MED-LOW,10.0%,-185.13,0.0,810.6s,6.0x,✅ Success
-LOW,10.0%,-184.55,0.0,711.7s,8.0x,✅ Success
